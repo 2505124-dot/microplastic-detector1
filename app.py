@@ -83,10 +83,9 @@ def detect_particles(image, condition, sensitivity=5, min_area=12, max_area=4000
         (_, _), (rw, rh), _ = cv2.minAreaRect(c)
         long_side, short_side = max(rw, rh), max(min(rw, rh), 1.0)
         aspect = long_side / short_side
-        shape = "Fibre-like" if aspect >= 3.0 and long_side >= 12 else "Fragment/round-like"
         rows.append({"Area_pixels": round(area, 1), "X": x, "Y": y, "Width": bw,
                      "Height": bh, "Contrast": round(contrast, 1),
-                     "Aspect_ratio": round(aspect, 2), "Shape_hint": shape})
+                     "Aspect_ratio": round(aspect, 2)})
     rows.sort(key=lambda r: (r["Y"], r["X"]))
     for i, r in enumerate(rows, 1):
         r["Particle"] = i
@@ -99,12 +98,42 @@ def detect_particles(image, condition, sensitivity=5, min_area=12, max_area=4000
     return {"condition_used": used, "mask": mask, "result": result, "rows": rows, "thr": thr}
 
 
-def count_blank_particles(blank_image, condition, sensitivity, min_area, max_area,
-                          use_clahe, s_min, hue_filter, h_low, h_high):
-    blank_image = resize_image(blank_image, 1000)
-    res = detect_particles(blank_image, condition, sensitivity, min_area, max_area,
-                           use_clahe, s_min, hue_filter, h_low, h_high)
-    return len(res["rows"]), res["result"]
+def show_single_result(res, title):
+    st.subheader(title)
+    c1, c2 = st.columns(2)
+    c1.metric("Suspected particles", len(res["rows"]))
+    c2.metric("Lighting used", res["condition_used"])
+
+    t1, t2, t3 = st.tabs(["🖼️ Detected Image", "🧩 Detection Mask", "📋 Particle Report"])
+
+    with t1:
+        show_image(cv2.cvtColor(res["result"], cv2.COLOR_BGR2RGB),
+                   "Suspected particles marked with red boxes")
+
+    with t2:
+        show_image(res["mask"],
+                   "White areas are what the software treated as particles")
+
+    with t3:
+        if res["rows"]:
+            df = pd.DataFrame(res["rows"])
+            cols = ["Particle", "Area_pixels", "Aspect_ratio", "Contrast", "X", "Y", "Width", "Height"]
+            st.dataframe(df[cols], hide_index=True)
+            st.bar_chart(df.set_index("Particle")[["Area_pixels"]])
+        else:
+            st.info("No suspected particles found. Try a higher Sensitivity, a smaller minimum area, or check the lighting condition.")
+
+
+def compare_before_after(before_res, after_res):
+    before_count = len(before_res["rows"])
+    after_count = len(after_res["rows"])
+
+    if before_count > 0:
+        efficiency = ((before_count - after_count) / before_count) * 100
+    else:
+        efficiency = 0.0
+
+    return before_count, after_count, efficiency
 
 
 import streamlit as st
@@ -120,33 +149,24 @@ def show_image(img, caption):
 
 
 st.set_page_config(
-    page_title="Microplastic Screening Detector",
+    page_title="Microplastic Detection System",
     page_icon="🔬",
     layout="wide"
 )
 
-st.title("🔬 Microplastic Screening Detector")
+st.title("🔬 Microplastic Detection System")
 st.caption(
-    "Image-based screening of suspected particles in water samples "
-    "under LED, UV and Nile Red + blue light conditions."
-)
-
-st.warning(
-    "⚠️ This software identifies **suspected particles**, not confirmed microplastics. "
-    "Minerals, dust, bubbles, fibres and other natural or organic particles may also appear as suspected particles. "
-    "The software does not confirm that a particle is plastic. "
-    "Final confirmation requires laboratory methods such as FTIR or Raman spectroscopy."
+    "Detect suspected particles in water samples using LED, UV and Nile Red + blue light."
 )
 
 with st.expander("🔬 How this software works"):
     st.markdown("""
     1. Choose the lighting condition.
-    2. Upload or capture the microscope image.
-    3. The software changes the image to grey.
-    4. It creates a black-and-white detection mask.
-    5. It finds the shape of each white spot.
-    6. It marks suspected particles with red boxes.
-    7. It gives a CSV report and result image.
+    2. Upload or capture the BEFORE filtration image.
+    3. Check the BEFORE result.
+    4. Upload or capture the AFTER filtration image.
+    5. Check the AFTER result.
+    6. When both images are available, check the final comparison and filtration efficiency.
     """)
 
 st.sidebar.title("🔬 Microplastic Detector")
@@ -159,13 +179,7 @@ sample_type = st.sidebar.selectbox(
 )
 sample_location = st.sidebar.text_input("Sample location", placeholder="e.g. Ratnagiri")
 
-st.sidebar.header("📷 Image Source")
-input_method = st.sidebar.radio(
-    "How do you want to give the image?",
-    ["Upload existing image", "Take photo using camera"]
-)
-
-st.sidebar.header("💡 Lighting and Detection")
+st.sidebar.header("💡 Detection Settings")
 condition = st.sidebar.selectbox(
     "Lighting condition",
     CONDITIONS,
@@ -179,14 +193,6 @@ min_area = st.sidebar.slider("Minimum particle area (pixels)", 3, 300, 12)
 max_area = st.sidebar.slider("Maximum particle area (pixels)", 100, 20000, 4000)
 use_clahe = st.sidebar.checkbox("Improve contrast (for faint images)", value=False)
 
-st.sidebar.header("🧪 Blank Control")
-use_blank = st.sidebar.checkbox("Use blank control (recommended)", value=True)
-blank_file = st.sidebar.file_uploader(
-    "Upload blank/distilled water image",
-    type=["jpg", "jpeg", "png"],
-    key="blank"
-)
-
 with st.sidebar.expander("⚙️ Advanced (Nile Red + blue light)"):
     s_min = st.slider("Minimum colour saturation", 0, 255, 60,
                       help="Ignores white glare and grey dust. Raise it if too many white spots are marked.")
@@ -194,108 +200,108 @@ with st.sidebar.expander("⚙️ Advanced (Nile Red + blue light)"):
     h_low = st.slider("Hue low", 0, 179, 0)
     h_high = st.slider("Hue high", 0, 179, 179)
 
-if input_method == "Upload existing image":
-    uploaded = st.file_uploader("Upload microscope image", type=["jpg", "jpeg", "png"])
-else:
-    uploaded = st.camera_input("Take a photo with camera or USB microscope")
-
-if uploaded is None:
-    st.info("Upload an image or take a photo to start. The result updates automatically when you change a setting.")
-    st.markdown("""
-    ### How to use
-    1. Choose the lighting condition of your photo.
-    2. Upload or capture the image.
-    3. Adjust Sensitivity and particle area until the red boxes match the real particles.
-    4. Download the CSV report and result image.
-    """)
-    st.stop()
-
-data = np.asarray(bytearray(uploaded.getvalue()), dtype=np.uint8)
-image = cv2.imdecode(data, cv2.IMREAD_COLOR)
-if image is None:
-    st.error("Could not read this image. Please use a valid JPG or PNG file.")
-    st.stop()
-
-image = resize_image(image, 1000)
-analysis_time = datetime.now().strftime("%d-%m-%Y %H:%M")
-res = detect_particles(image, condition, sensitivity, min_area, max_area,
-                       use_clahe, s_min, hue_filter, h_low, h_high)
-rows = res["rows"]
-df = pd.DataFrame(rows)
-
-blank_count = 0
-blank_result = None
-
-if use_blank and blank_file is not None:
-    blank_data = np.asarray(bytearray(blank_file.getvalue()), dtype=np.uint8)
-    blank_image = cv2.imdecode(blank_data, cv2.IMREAD_COLOR)
-    if blank_image is None:
-        st.error("Could not read blank control image.")
-    else:
-        blank_count, blank_result = count_blank_particles(
-            blank_image, condition, sensitivity, min_area, max_area,
-            use_clahe, s_min, hue_filter, h_low, h_high
-        )
-
-extra_count = max(0, len(rows) - blank_count)
-
-if condition == "Auto-detect":
-    st.info(f"Auto-detect chose: {res['condition_used']}. If this is wrong, select the correct lighting in the sidebar.")
-
-st.subheader("📊 Screening Result")
-
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Suspected particles", len(rows))
-c2.metric("Blank particles", blank_count)
-c3.metric("Extra suspected particles", extra_count)
-c4.metric("Lighting used", res["condition_used"])
-
-if extra_count == 0:
-    st.success("No extra suspected particles compared with blank control. Sample looks clean by this screening method.")
-elif extra_count <= 2:
-    st.info("Very few extra suspected particles compared with blank control.")
-else:
-    st.warning("Extra suspected particles detected compared with blank control.")
-
-t1, t2, t3 = st.tabs(["🖼️ Detected Image", "🧩 Detection Mask", "📋 Particle Report"])
-
-with t1:
-    show_image(cv2.cvtColor(res["result"], cv2.COLOR_BGR2RGB),
-               "Suspected particles marked with red boxes")
-
-with t2:
-    show_image(res["mask"],
-               "White areas are what the software treated as particles")
-
-with t3:
-    if rows:
-        cols = ["Particle", "Shape_hint", "Area_pixels", "Aspect_ratio", "Contrast", "X", "Y", "Width", "Height"]
-        st.dataframe(df[cols], hide_index=True)
-        st.bar_chart(df.set_index("Particle")[["Area_pixels"]])
-    else:
-        st.info("No suspected particles found. Try a higher Sensitivity, a smaller minimum area, or check the lighting condition.")
-
-if rows:
-    rep = df.copy()
-    rep.insert(0, "Sample_type", sample_type)
-    rep.insert(1, "Location", sample_location or "Not provided")
-    rep.insert(2, "Lighting", res["condition_used"])
-    rep.insert(3, "Sensitivity", sensitivity)
-    rep.insert(4, "Analysis_time", analysis_time)
-    st.download_button("Download particle report (CSV)", rep.to_csv(index=False).encode("utf-8"),
-                       "particle_report.csv", "text/csv")
-
-ok1, enc1 = cv2.imencode(".jpg", res["result"])
-ok2, enc2 = cv2.imencode(".jpg", res["mask"])
-d1, d2 = st.columns(2)
-if ok1:
-    d1.download_button("🖼️ Download result image", enc1.tobytes(), "microplastic_result.jpg", "image/jpeg")
-if ok2:
-    d2.download_button("🧩 Download mask image", enc2.tobytes(), "detection_mask.jpg", "image/jpeg")
-
-st.warning(
-    "⚠️ These are suspected particles from image-based screening. "
-    "Minerals, dust, bubbles, fibres and other natural or organic particles may also be marked. "
-    "This software does not confirm plastic. "
-    "Confirmation requires FTIR or Raman spectroscopy."
+st.sidebar.header("🔬 Filtration Test")
+input_method = st.sidebar.radio(
+    "How do you want to give the image?",
+    ["Upload existing image", "Take photo using camera"]
 )
+
+st.subheader("🔬 Filtration Test")
+st.caption("Check BEFORE and AFTER filtration images one by one. When both are available, the final comparison is shown.")
+
+f_up1, f_up2 = st.columns(2)
+
+if input_method == "Upload existing image":
+    before_file = f_up1.file_uploader(
+        "Upload BEFORE filtration image",
+        type=["jpg", "jpeg", "png"],
+        key="before"
+    )
+    after_file = f_up2.file_uploader(
+        "Upload AFTER filtration image",
+        type=["jpg", "jpeg", "png"],
+        key="after"
+    )
+else:
+    before_file = f_up1.camera_input("Take BEFORE filtration photo")
+    after_file = f_up2.camera_input("Take AFTER filtration photo")
+
+analysis_time = datetime.now().strftime("%d-%m-%Y %H:%M")
+
+before_res = None
+after_res = None
+
+if before_file is not None:
+    before_data = np.asarray(bytearray(before_file.getvalue()), dtype=np.uint8)
+    before_image = cv2.imdecode(before_data, cv2.IMREAD_COLOR)
+    if before_image is None:
+        st.error("Could not read BEFORE filtration image. Please use a valid JPG or PNG file.")
+    else:
+        before_image = resize_image(before_image, 1000)
+        before_res = detect_particles(before_image, condition, sensitivity, min_area, max_area,
+                                      use_clahe, s_min, hue_filter, h_low, h_high)
+        show_single_result(before_res, "🧪 BEFORE Filtration Result")
+
+if after_file is not None:
+    after_data = np.asarray(bytearray(after_file.getvalue()), dtype=np.uint8)
+    after_image = cv2.imdecode(after_data, cv2.IMREAD_COLOR)
+    if after_image is None:
+        st.error("Could not read AFTER filtration image. Please use a valid JPG or PNG file.")
+    else:
+        after_image = resize_image(after_image, 1000)
+        after_res = detect_particles(after_image, condition, sensitivity, min_area, max_area,
+                                     use_clahe, s_min, hue_filter, h_low, h_high)
+        show_single_result(after_res, "🧪 AFTER Filtration Result")
+
+if before_res is not None and after_res is not None:
+    before_count, after_count, efficiency = compare_before_after(before_res, after_res)
+
+    st.subheader("🧪 Final Filtration Comparison")
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Before filtration", before_count)
+    c2.metric("After filtration", after_count)
+    c3.metric("Filtration efficiency", f"{efficiency:.1f}%")
+
+    if efficiency >= 80:
+        st.success("High removal of suspected particles after filtration.")
+    elif efficiency >= 50:
+        st.info("Moderate removal of suspected particles after filtration.")
+    else:
+        st.warning("Low removal of suspected particles after filtration.")
+
+    f1, f2, f3 = st.tabs(["🖼️ Before Filtration", "🖼️ After Filtration", "📋 Final Report"])
+
+    with f1:
+        show_image(cv2.cvtColor(before_res["result"], cv2.COLOR_BGR2RGB),
+                   "Before filtration: suspected particles marked with red boxes")
+
+    with f2:
+        show_image(cv2.cvtColor(after_res["result"], cv2.COLOR_BGR2RGB),
+                   "After filtration: suspected particles marked with red boxes")
+
+    with f3:
+        filt_df = pd.DataFrame({
+            "Stage": ["Before filtration", "After filtration"],
+            "Suspected particles": [before_count, after_count]
+        })
+        st.dataframe(filt_df, hide_index=True)
+        st.bar_chart(filt_df.set_index("Stage"))
+
+    st.download_button(
+        "📄 Download final filtration report (CSV)",
+        filt_df.to_csv(index=False).encode("utf-8"),
+        "final_filtration_report.csv",
+        "text/csv"
+    )
+
+    ok1, enc1 = cv2.imencode(".jpg", before_res["result"])
+    ok2, enc2 = cv2.imencode(".jpg", after_res["result"])
+    d1, d2 = st.columns(2)
+    if ok1:
+        d1.download_button("🖼️ Download before result image", enc1.tobytes(), "before_filtration_result.jpg", "image/jpeg")
+    if ok2:
+        d2.download_button("🖼️ Download after result image", enc2.tobytes(), "after_filtration_result.jpg", "image/jpeg")
+
+if before_res is None and after_res is None:
+    st.info("Upload or capture the BEFORE filtration image first. Then upload or capture the AFTER filtration image.")
